@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -15,75 +16,53 @@
 
 #define TICK_NS 10000000ULL
 #define HALF_SECOND_NS 500000000ULL
-#define DEADLOCK_INTERVAL_NS BILLION
-#define LAUNCH_CUTOFF_NS (5ULL * BILLION) /* Stage 8: five REAL seconds, measured using CLOCK_MONOTONIC. */
+#define MEMORY_NS 100ULL
+#define DISK_NS 14000000ULL
+#define LAUNCH_CUTOFF_NS (5ULL * BILLION)
 #define SAFETY_ALARM_SECONDS 15
-#define MAX_LOG_LINES 10000U
 
-struct ResourceDescriptor { int total, available; };
 struct PCB {
     int occupied;
     pid_t pid;
     int simulatedPid;
     unsigned long long startTime;
     int blocked;
-    int resourcesAllocated[RESOURCE_CLASSES];
-    int requestedResource;
-    unsigned long long requestOrder; /* FIFO order for blocked requests */
+    int pageTable[PAGE_COUNT];
+    int requestedAddress, requestedWrite;
+    unsigned long long requestOrder, requestTime, eventWait;
+    unsigned long long accesses, accessTime;
 };
-
+struct FrameTable {
+    int occupied, owner, page, dirtyBit;
+    unsigned long long lastUsed;
+};
+/* Only the head of the FIFO queue is serviced by the disk. */
+struct Device {
+    int slot, frame;
+    unsigned long long finish;
+};
+struct Statistics {
+    unsigned long long reads, writes, hits, faults, completed, accessTime;
+    unsigned long long replacements, dirtyEvictions, dirtyFlips, dirtySets;
+    unsigned long long softWaits;
+};
 static volatile sig_atomic_t stopRequested = 0;
 static FILE *logFile = NULL;
-static unsigned int logLines = 0;
 static int verbose = 1;
-static unsigned long long grantsSinceStart = 0;
 
 static void signalHandler(int sig) { stopRequested = sig; }
-
-/* Stage 8 logging: ordinary output is capped at 10000 complete lines.
- * Unlike Stage 5, this implementation does not cut a log line in half.
- * Final statistics
- * bypass this cap, as explicitly required by Assignment 5. */
-static void outputOSS(int force, const char *fmt, va_list args)
-{
-    if (!force && logLines >= MAX_LOG_LINES) return;
-    va_list copy;
-    va_copy(copy, args);
-    int needed = vsnprintf(NULL, 0, fmt, copy);
-    va_end(copy);
-    if (needed < 0) return;
-    char *buffer = malloc((size_t)needed + 1);
-    if (!buffer) return;
-    vsnprintf(buffer, (size_t)needed + 1, fmt, args);
-    /* A line is counted only once it is complete; don't truncate lines. */
-    char *line = buffer;
-    while (*line) {
-        char *end = strchr(line, '\n');
-        size_t length = end ? (size_t)(end - line + 1) : strlen(line);
-        if (force || logLines < MAX_LOG_LINES) {
-            fwrite(line, 1, length, stdout);
-            if (logFile) fwrite(line, 1, length, logFile);
-            if (!force && end) ++logLines;
-        }
-        line += length;
-    }
-    free(buffer);
-    fflush(stdout);
-    if (logFile) fflush(logFile);
-}
+/* Retain dual OSS logging; no P5 line cap, since P6 requires periodic maps. */
 static void logOSS(const char *fmt, ...)
 {
-    va_list args;
+    va_list args, copy;
     va_start(args, fmt);
-    outputOSS(0, fmt, args);
+    va_copy(copy, args);
+    vfprintf(stdout, fmt, args);
+    if (logFile) vfprintf(logFile, fmt, copy);
+    va_end(copy);
     va_end(args);
-}
-static void finalOSS(const char *fmt, ...)
-{
-    va_list args;
-    va_start(args, fmt);
-    outputOSS(1, fmt, args);
-    va_end(args);
+    fflush(stdout);
+    if (logFile) fflush(logFile);
 }
 static int realElapsedAtLeast(const struct timespec *started,
                               unsigned long long threshold)
@@ -120,13 +99,12 @@ static void printHelp(const char *name)
     printf("Usage: %s [-h] [-n proc] [-s simul] [-t seconds] "
            "[-i seconds] [-f logfile] [-v|-q]\n", name);
     printf("Defaults: -n 1 -s 1 -t 1 -i 0.1 -f log.txt\n");
-    printf("Stage 8: resource management, deadlock recovery, and final reporting.\n");
-    printf("-v verbose resource-event logs (default); -q quiet event logs.\n");
+    printf("Assignment 6, build stage %d; -q suppresses routine hit/request lines.\n", STAGE);
 }
-static int sendMessage(int q, pid_t pid, int status, int resource)
+static int sendMessage(int q, pid_t pid, int status, int address, int write)
 {
     struct Message m = { .mtype = (long)pid, .sender = getpid(),
-                         .status = status, .resource = resource };
+                         .status = status, .address = address, .write = write };
     while (!stopRequested) {
         if (msgsnd(q, &m, MESSAGE_SIZE, 0) == 0) return 0;
         if (errno != EINTR) return -1;
@@ -134,16 +112,31 @@ static int sendMessage(int q, pid_t pid, int status, int resource)
     errno = EINTR;
     return -1;
 }
+/* Nonblocking polling also notices an exec failure or an unexpectedly dead
+ * worker, rather than waiting forever for a reply from a dead process. */
 static int receiveReply(int q, pid_t pid, struct Message *m)
 {
     while (!stopRequested) {
-        ssize_t n = msgrcv(q, m, MESSAGE_SIZE, (long)getpid(), 0);
-        if (n == -1 && errno == EINTR) continue;
-        if (n != (ssize_t)MESSAGE_SIZE || m->sender != pid) {
-            if (n >= 0) errno = EPROTO;
+        ssize_t n = msgrcv(q, m, MESSAGE_SIZE, (long)getpid(), IPC_NOWAIT);
+        if (n == (ssize_t)MESSAGE_SIZE && m->sender == pid) return 0;
+        if (n >= 0) { errno = EPROTO; return -1; }
+        if (errno == EINTR) continue;
+        if (errno != ENOMSG) return -1;
+#ifndef __CYGWIN__
+        siginfo_t info = {0};
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == -1) {
+            if (errno == EINTR) continue;
             return -1;
         }
-        return 0;
+        if (info.si_pid != 0) {
+            /* A terminating worker can have sent its final reply just before exit. */
+            n = msgrcv(q, m, MESSAGE_SIZE, (long)getpid(), IPC_NOWAIT);
+            if (n == (ssize_t)MESSAGE_SIZE && m->sender == pid) return 0;
+            errno = ECHILD; return -1;
+        }
+#endif
+        struct timespec pause = { .tv_nsec = 100000L };
+        nanosleep(&pause, NULL);
     }
     errno = EINTR;
     return -1;
@@ -154,206 +147,240 @@ static int findFreePCB(const struct PCB table[])
         if (!table[i].occupied) return i;
     return -1;
 }
-static int verifyResources(const struct PCB table[],
-                           const struct ResourceDescriptor res[])
+static void clearPCB(struct PCB *pcb)
 {
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) {
-        int allocated = 0;
-        for (int p = 0; p < MAX_PROCESSES; ++p) {
-            if (!table[p].occupied) continue;
-            int owned = table[p].resourcesAllocated[r];
-            if (owned < 0 || owned > INSTANCES_PER_RESOURCE) return -1;
-            allocated += owned;
+    *pcb = (struct PCB){ .requestedAddress = -1 };
+    for (int p = 0; p < PAGE_COUNT; ++p) pcb->pageTable[p] = -1;
+}
+static void clearFrame(struct FrameTable *frame, struct Statistics *stats)
+{
+    if (frame->dirtyBit) ++stats->dirtyFlips;
+    *frame = (struct FrameTable){ .owner = -1, .page = -1 };
+}
+/* Stage 5: verify both directions of every page-to-frame mapping. */
+static int verifyMemory(const struct PCB table[], const struct FrameTable frames[])
+{
+    for (int p = 0; p < MAX_PROCESSES; ++p) {
+        for (int page = 0; page < PAGE_COUNT; ++page) {
+            int f = table[p].pageTable[page];
+            if (f == -1) continue;
+            if (!table[p].occupied || f < 0 || f >= FRAME_COUNT ||
+                !frames[f].occupied || frames[f].owner != p ||
+                frames[f].page != page) return -1;
         }
-        if (res[r].total != INSTANCES_PER_RESOURCE ||
-            res[r].available < 0 || res[r].available > res[r].total ||
-            allocated + res[r].available != res[r].total) return -1;
+    }
+    for (int f = 0; f < FRAME_COUNT; ++f) {
+        if (!frames[f].occupied) {
+            if (frames[f].owner != -1 || frames[f].page != -1 || frames[f].dirtyBit)
+                return -1;
+            continue;
+        }
+        int p = frames[f].owner, page = frames[f].page;
+        if (p < 0 || p >= MAX_PROCESSES || page < 0 || page >= PAGE_COUNT ||
+            !table[p].occupied || table[p].pageTable[page] != f) return -1;
     }
     return 0;
 }
-static void printTables(const struct PCB table[],
-                        const struct ResourceDescriptor res[],
-                        const struct Clock *clock)
+static void printTables(const struct PCB table[], const struct FrameTable frames[],
+                        const struct Clock *clock, const struct Device *disk)
 {
     logOSS("OSS PID:%ld SysClockS:%u SysClockNano:%09u\n",
            (long)getpid(), clock->seconds, clock->nanoseconds);
-    logOSS("Slot Occupied SimPID ActualPID Blocked Request\n");
+    logOSS("Slot Occupied SimPID ActualPID Blocked Address EventDue(ns)\n");
     for (int p = 0; p < MAX_PROCESSES; ++p) {
         if (!table[p].occupied) continue;
-        logOSS("%4d %8d %6d %9ld %7d %7d\n", p,
-               table[p].occupied, table[p].simulatedPid,
-               (long)table[p].pid, table[p].blocked,
-               table[p].requestedResource);
+        logOSS("%4d %8d %6d %9ld %7d %7d %llu\n", p, table[p].occupied,
+               table[p].simulatedPid, (long)table[p].pid, table[p].blocked,
+               table[p].requestedAddress, table[p].eventWait);
     }
-    logOSS("Current system resources\n");
-    logOSS("           R0  R1  R2  R3  R4\n");
-    logOSS("Total    ");
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) logOSS("%4d", res[r].total);
-    logOSS("\nAvailable");
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) logOSS("%4d", res[r].available);
-    logOSS("\nResources allocated:\n");
-    logOSS("           R0  R1  R2  R3  R4\n");
+    logOSS("Current memory layout at %u:%09u\n", clock->seconds, clock->nanoseconds);
+    logOSS("Frame Occupied Dirty Process Page LRUs LRUn\n");
+    for (int f = 0; f < FRAME_COUNT; ++f) {
+        const struct FrameTable *fr = &frames[f];
+        logOSS("%5d %8s %5d %7d %4d %llu %09llu\n", f,
+               disk->slot >= 0 && disk->frame == f ? "I/O" : fr->occupied ? "Yes" : "No",
+               fr->dirtyBit, fr->occupied ? table[fr->owner].simulatedPid : -1,
+               fr->page, fr->lastUsed / BILLION, fr->lastUsed % BILLION);
+    }
     for (int p = 0; p < MAX_PROCESSES; ++p) {
         if (!table[p].occupied) continue;
-        logOSS("P%-9d", table[p].simulatedPid);
-        for (int r = 0; r < RESOURCE_CLASSES; ++r)
-            logOSS("%4d", table[p].resourcesAllocated[r]);
-        logOSS("\n");
+        logOSS("P%d page table: [", table[p].simulatedPid);
+        for (int page = 0; page < PAGE_COUNT; ++page) logOSS(" %d", table[p].pageTable[page]);
+        logOSS(" ]\n");
     }
-    logOSS("Processes blocked on resources:\n");
+    logOSS("Processes blocked on disk (FIFO order):\n");
+    unsigned long long previous = 0;
     int count = 0;
-    for (int p = 0; p < MAX_PROCESSES; ++p) {
-        if (table[p].occupied && table[p].blocked) {
-            logOSS("P%d waiting on R%d\n", table[p].simulatedPid,
-                   table[p].requestedResource);
-            ++count;
-        }
+    for (;;) {
+        int chosen = -1;
+        for (int p = 0; p < MAX_PROCESSES; ++p)
+            if (table[p].occupied && table[p].blocked && table[p].requestOrder > previous &&
+                (chosen < 0 || table[p].requestOrder < table[chosen].requestOrder)) chosen = p;
+        if (chosen < 0) break;
+        logOSS("P%d %s address %d (%s)\n", table[chosen].simulatedPid,
+               table[chosen].requestedWrite ? "write" : "read", table[chosen].requestedAddress,
+               chosen == disk->slot ? "in service" : "queued");
+        previous = table[chosen].requestOrder; ++count;
     }
     if (!count) logOSS("None\n");
 }
-/* A blocked request is kept in the PCB rather than in a second array.
- * requestOrder gives a FIFO waiting order within each resource class.
- * When an instance is free, wake the oldest waiting requester of that class.
- * The worker remains asleep in msgrcv until GRANTED is sent.
- */
-static int grantWaiting(struct PCB table[],
-                        struct ResourceDescriptor res[], int msgid,
-                        const struct Clock *clock,
-                        unsigned long long *deferredGrants)
+/* Stage 8: free frame first; otherwise choose the least recently used frame.
+ * Stages 5-7 use the first occupied frame as a temporary replacement policy. */
+static int chooseFrame(const struct FrameTable frames[])
 {
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) {
-        while (res[r].available > 0) {
-            int chosen = -1;
-            for (int p = 0; p < MAX_PROCESSES; ++p) {
-                if (!table[p].occupied || !table[p].blocked ||
-                    table[p].requestedResource != r) continue;
-                if (chosen == -1 ||
-                    table[p].requestOrder < table[chosen].requestOrder)
-                    chosen = p;
+    for (int f = 0; f < FRAME_COUNT; ++f)
+        if (!frames[f].occupied) return f;
+    int chosen = 0;
+    if (STAGE >= 8)
+        for (int f = 1; f < FRAME_COUNT; ++f)
+            if (frames[f].lastUsed < frames[chosen].lastUsed) chosen = f;
+    return chosen;
+}
+static unsigned long long evictFrame(struct PCB table[], struct FrameTable frames[],
+                                     int f, struct Statistics *stats)
+{
+    unsigned long long extra = 0;
+    if (frames[f].occupied) {
+        struct FrameTable *fr = &frames[f];
+        logOSS("OSS: Clearing frame %d (%s victim P%d page %d, last use %llu:%09llu)\n",
+               f, STAGE >= 8 ? "LRU" : "temporary", table[fr->owner].simulatedPid,
+               fr->page, fr->lastUsed / BILLION, fr->lastUsed % BILLION);
+        table[fr->owner].pageTable[fr->page] = -1;
+        ++stats->replacements;
+        if (fr->dirtyBit) {
+            ++stats->dirtyEvictions;
+            if (STAGE >= 7) {
+                extra = DISK_NS;
+                logOSS("OSS: Dirty bit of frame %d set; adding 14 ms disk write\n", f);
             }
-            if (chosen == -1) break;
-            struct PCB *pcb = &table[chosen];
-            --res[r].available;
-            ++pcb->resourcesAllocated[r];
-            pcb->blocked = 0;
-            pcb->requestedResource = -1;
-            pcb->requestOrder = 0;
-            ++*deferredGrants;
-            ++grantsSinceStart;
-            if (grantsSinceStart % 20 == 0)
-                printTables(table, res, clock);
-            if (verbose) logOSS("OSS: Unblocking P%d, granting queued R%d at %u:%09u\n",
-                   pcb->simulatedPid, r, clock->seconds, clock->nanoseconds);
-            if (sendMessage(msgid, pcb->pid, GRANTED, r) == -1)
-                return -1;
         }
+        clearFrame(fr, stats);
     }
+    return extra;
+}
+static void installPage(struct PCB table[], struct FrameTable frames[], int p, int page, int f)
+{
+    frames[f] = (struct FrameTable){ .occupied = 1, .owner = p, .page = page };
+    table[p].pageTable[page] = f;
+    logOSS("OSS: Swapped in P%d page %d into frame %d\n", table[p].simulatedPid, page, f);
+}
+static void touchFrame(struct FrameTable *frame, int write, unsigned long long now,
+                       struct Statistics *stats)
+{
+    frame->lastUsed = now;
+    if (write && !frame->dirtyBit) {
+        frame->dirtyBit = 1;
+        ++stats->dirtyFlips;
+        ++stats->dirtySets;
+    }
+}
+static int finishAccess(struct PCB *pcb, struct FrameTable *frame, struct Clock *clock,
+                        int msgid, int address, int write, unsigned long long started,
+                        struct Statistics *stats)
+{
+    incrementClock(clock, MEMORY_NS);
+    unsigned long long now = clockValue(clock);
+    if (frame) touchFrame(frame, write, now, stats);
+    unsigned long long elapsed = now - started;
+    ++pcb->accesses; pcb->accessTime += elapsed;
+    ++stats->completed; stats->accessTime += elapsed;
+    return sendMessage(msgid, pcb->pid, GRANTED, address, write);
+}
+/* Stage 6: choose oldest blocked PCB. The disk performs only one request
+ * at a time; eviction and reservation occur at the start of disk service. */
+static void startDevice(struct PCB table[], struct FrameTable frames[],
+                        struct Device *disk, const struct Clock *clock,
+                        struct Statistics *stats)
+{
+    if (disk->slot >= 0) return;
+    int chosen = -1;
+    for (int p = 0; p < MAX_PROCESSES; ++p)
+        if (table[p].occupied && table[p].blocked &&
+            (chosen < 0 || table[p].requestOrder < table[chosen].requestOrder)) chosen = p;
+    if (chosen < 0) return;
+    int f = chooseFrame(frames);
+    unsigned long long delay = DISK_NS + evictFrame(table, frames, f, stats);
+    *disk = (struct Device){ .slot = chosen, .frame = f, .finish = clockValue(clock) + delay };
+    table[chosen].eventWait = disk->finish;
+    logOSS("OSS: Disk starting P%d page %d in frame %d; service %llu ns\n",
+           table[chosen].simulatedPid, table[chosen].requestedAddress / PAGE_SIZE, f, delay);
+}
+/* Advance through exact disk completion times even if the 10 ms scheduler
+ * tick crosses an event. This prevents artificial disk service inflation. */
+static int advanceTime(struct PCB table[], struct FrameTable frames[], struct Device *disk,
+                       struct Clock *clock, int msgid, unsigned long long ns,
+                       struct Statistics *stats)
+{
+    unsigned long long target = clockValue(clock) + ns;
+    while (disk->slot >= 0 && disk->finish <= target) {
+        if (disk->finish > clockValue(clock)) incrementClock(clock, disk->finish - clockValue(clock));
+        int p = disk->slot, f = disk->frame;
+        struct PCB *pcb = &table[p];
+        int address = pcb->requestedAddress, write = pcb->requestedWrite;
+        installPage(table, frames, p, address / PAGE_SIZE, f);
+        pcb->blocked = 0; pcb->requestedAddress = -1; pcb->eventWait = 0;
+        pcb->requestOrder = 0; pcb->requestedWrite = 0;
+        logOSS("OSS: Unblocking P%d; address %d %s complete at %u:%09u\n",
+               pcb->simulatedPid, address, write ? "write" : "read", clock->seconds, clock->nanoseconds);
+        if (finishAccess(pcb, &frames[f], clock, msgid, address, write, pcb->requestTime, stats) == -1)
+            return -1;
+        *disk = (struct Device){ .slot = -1, .frame = -1 };
+        startDevice(table, frames, disk, clock, stats);
+    }
+    if (clockValue(clock) < target) incrementClock(clock, target - clockValue(clock));
     return 0;
 }
-
-/* Stage 6: deadlock detection for multiple instances of each resource class.
- * Work starts with available instances. A runnable process has no pending
- * request and may finish, releasing its allocation. A blocked process needs
- * exactly one instance of its requested resource to proceed. Repeat until
- * no further process can finish. Remaining processes are deadlocked.
- * This function DOES NOT terminate or change any actual process or resource.
- * It writes a deadlocked-slot mask for the recovery caller.
- */
-static int detectDeadlock(const struct PCB table[],
-                          const struct ResourceDescriptor res[],
-                          const struct Clock *clock, int deadlocked[MAX_PROCESSES])
+static int handleRequest(struct PCB table[], struct FrameTable frames[], struct Device *disk,
+                         int slot, const struct Message *reply, struct Clock *clock,
+                         int msgid, unsigned long long *sequence, struct Statistics *stats)
 {
-    int work[RESOURCE_CLASSES];
-    int finish[MAX_PROCESSES];
-    for (int r = 0; r < RESOURCE_CLASSES; ++r)
-        work[r] = res[r].available;
-    for (int p = 0; p < MAX_PROCESSES; ++p)
-        finish[p] = !table[p].occupied;
-
-    int progress;
-    do {
-        progress = 0;
-        for (int p = 0; p < MAX_PROCESSES; ++p) {
-            if (finish[p]) continue;
-            int requested = table[p].requestedResource;
-            if (table[p].blocked &&
-                (requested < 0 || requested >= RESOURCE_CLASSES ||
-                 work[requested] < 1))
-                continue;
-            for (int r = 0; r < RESOURCE_CLASSES; ++r)
-                work[r] += table[p].resourcesAllocated[r];
-            finish[p] = 1;
-            progress = 1;
-        }
-    } while (progress);
-
+    struct PCB *pcb = &table[slot];
+    int address = reply->address, write = reply->write;
+    if (address < 0 || address >= ADDRESS_LIMIT || (write != 0 && write != 1)) {
+        errno = EPROTO; return -1;
+    }
+    if (write) ++stats->writes; else ++stats->reads;
+    unsigned long long now = clockValue(clock);
+    if (verbose) logOSS("OSS: P%d requesting %s of address %d at %u:%09u\n",
+                       pcb->simulatedPid, write ? "write" : "read", address,
+                       clock->seconds, clock->nanoseconds);
+    if (STAGE < 5) {
+        ++stats->hits;
+        logOSS("OSS: P%d address %d granted (paging not yet enabled)\n", pcb->simulatedPid, address);
+        return finishAccess(pcb, NULL, clock, msgid, address, write, now, stats);
+    }
+    int page = address / PAGE_SIZE, f = pcb->pageTable[page];
+    if (f >= 0) {
+        ++stats->hits;
+        if (verbose) logOSS("OSS: Address %d in frame %d, %s for P%d\n", address, f,
+                           write ? "writing data" : "giving data", pcb->simulatedPid);
+        return finishAccess(pcb, &frames[f], clock, msgid, address, write, now, stats);
+    }
+    ++stats->faults;
+    logOSS("OSS: Address %d for P%d is not in a frame, pagefault\n", address, pcb->simulatedPid);
+    if (STAGE == 5) {
+        f = chooseFrame(frames);
+        (void)evictFrame(table, frames, f, stats);
+        installPage(table, frames, slot, page, f);
+        return finishAccess(pcb, &frames[f], clock, msgid, address, write, now, stats);
+    }
+    /* No reply: worker sleeps in msgrcv until the disk request completes. */
+    pcb->blocked = 1; pcb->requestedAddress = address; pcb->requestedWrite = write;
+    pcb->requestTime = now; pcb->requestOrder = ++*sequence;
+    startDevice(table, frames, disk, clock, stats);
+    return 0;
+}
+static void releaseAll(struct PCB *pcb, struct FrameTable frames[], struct Statistics *stats)
+{
     int count = 0;
-    for (int p = 0; p < MAX_PROCESSES; ++p)
-        deadlocked[p] = table[p].occupied && !finish[p];
-    logOSS("OSS running deadlock detection at %u:%09u\n",
-           clock->seconds, clock->nanoseconds);
-    for (int p = 0; p < MAX_PROCESSES; ++p) {
-        if (deadlocked[p]) {
-            logOSS("OSS: Deadlocked P%d waiting for R%d\n",
-                   table[p].simulatedPid, table[p].requestedResource);
-            ++count;
+    for (int page = 0; page < PAGE_COUNT; ++page) {
+        int f = pcb->pageTable[page];
+        if (f >= 0) {
+            clearFrame(&frames[f], stats);
+            pcb->pageTable[page] = -1; ++count;
         }
     }
-    if (!count) logOSS("OSS: No deadlock detected.\n");
-    else logOSS("OSS: %d deadlocked process(es) detected; "
-                "selecting one victim.\n", count);
-    return count;
-}
-
-/* Stage 7: pick one deadlocked victim: highest total allocation, then lowest
- * simulated PID for deterministic tie-breaking. Reclaiming more instances
- * increases the chance that queued requests can proceed. */
-static int chooseDeadlockVictim(const struct PCB table[],
-                                const int deadlocked[MAX_PROCESSES])
-{
-    int victim = -1, mostHeld = -1;
-    for (int p = 0; p < MAX_PROCESSES; ++p) {
-        if (!deadlocked[p]) continue;
-        int held = 0;
-        for (int r = 0; r < RESOURCE_CLASSES; ++r)
-            held += table[p].resourcesAllocated[r];
-        if (victim < 0 || held > mostHeld ||
-            (held == mostHeld &&
-             table[p].simulatedPid < table[victim].simulatedPid)) {
-            victim = p;
-            mostHeld = held;
-        }
-    }
-    return victim;
-}
-
-/* Stage 7: the victim is blocked in msgrcv, so it cannot exit normally.
- * Terminate and REAP it before making its resources available again.
- * The message queue remains intact for all surviving workers. */
-static int terminateDeadlockVictim(struct PCB *pcb)
-{
-    pid_t pid = pcb->pid;
-    if (kill(pid, SIGKILL) == -1 && errno != ESRCH)
-        return -1;
-    int status = 0;
-    pid_t waited;
-    do { waited = waitpid(pid, &status, 0); }
-    while (waited == -1 && errno == EINTR && !stopRequested);
-    if (waited != pid) return -1;
-    return 0;
-}
-
-static void releaseAll(struct PCB *pcb, struct ResourceDescriptor res[])
-{
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) {
-        int owned = pcb->resourcesAllocated[r];
-        if (owned) {
-            res[r].available += owned;
-            logOSS("OSS: Reclaimed %d of R%d from P%d\n",
-                   owned, r, pcb->simulatedPid);
-            pcb->resourcesAllocated[r] = 0;
-        }
-    }
+    logOSS("OSS: Released %d frames from P%d\n", count, pcb->simulatedPid);
 }
 
 int main(int argc, char **argv)
@@ -365,8 +392,8 @@ int main(int argc, char **argv)
         switch (option) {
         case 'h': printHelp(argv[0]); return 0;
         case 'n': case 's':
-            if (parseNumber(optarg, 1, 1000000, &value) ||
-                value != (double)(int)value) goto badOptions;
+            if (parseNumber(optarg, 1, 1000000, &value) || value != (double)(int)value)
+                goto badOptions;
             if (option == 'n') totalWorkers = (int)value;
             else maxSimultaneous = (int)value;
             break;
@@ -383,41 +410,33 @@ int main(int argc, char **argv)
         }
     }
     if (optind != argc) goto badOptions;
-    if (maxSimultaneous > MAX_PROCESSES) maxSimultaneous = MAX_PROCESSES;
+    if (maxSimultaneous > MAX_SIMULTANEOUS) maxSimultaneous = MAX_SIMULTANEOUS;
     if (maxSimultaneous > totalWorkers) maxSimultaneous = totalWorkers;
-
+    if (STAGE == 2 || STAGE == 3) totalWorkers = maxSimultaneous = 1;
     logFile = fopen(filename, "w");
     if (!logFile) { perror("fopen"); return 1; }
-    struct PCB table[MAX_PROCESSES] = {0};
-    struct ResourceDescriptor res[RESOURCE_CLASSES];
-    for (int r = 0; r < RESOURCE_CLASSES; ++r) {
-        res[r].total = INSTANCES_PER_RESOURCE;
-        res[r].available = INSTANCES_PER_RESOURCE;
-    }
-    for (int p = 0; p < MAX_PROCESSES; ++p) table[p].requestedResource = -1;
+    struct PCB table[MAX_PROCESSES];
+    struct FrameTable frames[FRAME_COUNT] = {0};
+    struct Statistics stats = {0};
+    struct Device disk = { .slot = -1, .frame = -1 };
+    for (int p = 0; p < MAX_PROCESSES; ++p) clearPCB(&table[p]);
+    for (int f = 0; f < FRAME_COUNT; ++f) clearFrame(&frames[f], &stats);
     struct Clock *clock = (void *)-1;
     int shmid = -1, msgid = -1, failed = 0;
     int launched = 0, running = 0, completed = 0;
     unsigned long long nextLaunch = 0, nextPrint = HALF_SECOND_NS;
-    unsigned long long nextDeadlock = DEADLOCK_INTERVAL_NS;
-    unsigned long long deadlockChecks = 0, detectionsWithDeadlock = 0;
-    unsigned long long deadlockVictims = 0;
     unsigned long long interval = (unsigned long long)(launchInterval * BILLION);
-    unsigned long long requests = 0, immediateGrants = 0, releases = 0;
-    unsigned long long blockedRequests = 0, deferredGrants = 0;
     unsigned long long requestSequence = 0;
     unsigned long long maximum = (unsigned long long)(maxWorkerTime * BILLION);
     srand((unsigned int)time(NULL) ^ (unsigned int)getpid());
-
     struct sigaction sa = {0};
     sa.sa_handler = signalHandler;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGINT, &sa, NULL) == -1 ||
-        sigaction(SIGTERM, &sa, NULL) == -1 ||
+    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1 ||
         sigaction(SIGALRM, &sa, NULL) == -1) {
         perror("sigaction"); failed = 1; goto cleanup;
     }
-    alarm(SAFETY_ALARM_SECONDS); /* Safety only; launch cutoff is 5 REAL seconds. */
+    alarm(SAFETY_ALARM_SECONDS);
     struct timespec realStart;
     if (clock_gettime(CLOCK_MONOTONIC, &realStart) == -1) {
         perror("clock_gettime"); failed = 1; goto cleanup;
@@ -431,236 +450,135 @@ int main(int argc, char **argv)
     if (msgid == -1) { perror("msgget"); failed = 1; goto cleanup; }
     char id[32];
     snprintf(id, sizeof(id), "%d", shmid);
-    if (setenv(SHM_ENV, id, 1) == -1) { failed = 1; goto cleanup; }
+    if (setenv(SHM_ENV, id, 1) == -1) { perror("setenv"); failed = 1; goto cleanup; }
     snprintf(id, sizeof(id), "%d", msgid);
-    if (setenv(MSG_ENV, id, 1) == -1) { failed = 1; goto cleanup; }
-    logOSS("OSS starting PID:%ld -n %d -s %d -t %.3f -i %.3f\n",
-           (long)getpid(), totalWorkers, maxSimultaneous,
-           maxWorkerTime, launchInterval);
-    printTables(table, res, clock);
-
-    /* Retained from Stage 5: round-robin selection of runnable workers only.
-     * Stage 8 also uses a real-time cutoff for new worker launches. */
+    if (setenv(MSG_ENV, id, 1) == -1) { perror("setenv"); failed = 1; goto cleanup; }
+    logOSS("OSS starting PID:%ld stage %d -n %d -s %d -t %.3f -i %.3f\n",
+           (long)getpid(), STAGE, totalWorkers, maxSimultaneous, maxWorkerTime, launchInterval);
+    logOSS("OSS: Shared memory ID %d; message queue ID %d\n", shmid, msgid);
+    if (STAGE == 1) {
+        incrementClock(clock, TICK_NS);
+        logOSS("OSS: Shared clock test %u:%09u\n", clock->seconds, clock->nanoseconds);
+        goto cleanup;
+    }
+    printTables(table, frames, clock, &disk);
+    /* Retained from Assignment 5: launch, select runnable PCB round-robin,
+     * send a dispatch, receive a response, then advance simulated time. */
     int nextSlot = 0;
     while (!stopRequested && (running > 0 ||
-           (launched < totalWorkers &&
-            !realElapsedAtLeast(&realStart, LAUNCH_CUTOFF_NS)))) {
+           (launched < totalWorkers && !realElapsedAtLeast(&realStart, LAUNCH_CUTOFF_NS)))) {
         unsigned long long now = clockValue(clock);
-        if (launched < totalWorkers && running < maxSimultaneous &&
-            now >= nextLaunch &&
+        if (launched < totalWorkers && running < maxSimultaneous && now >= nextLaunch &&
             !realElapsedAtLeast(&realStart, LAUNCH_CUTOFF_NS)) {
             int slot = findFreePCB(table);
             if (slot < 0) { failed = 1; break; }
-            /* A random maximum lifetime, measured in simulated nanoseconds. */
             double fraction = (double)rand() / ((double)RAND_MAX + 1.0);
-            unsigned long long duration =
-                (unsigned long long)(fraction * (long double)maximum);
+            unsigned long long duration = (unsigned long long)(fraction * (long double)maximum);
             char durationText[32];
             snprintf(durationText, sizeof(durationText), "%llu", duration);
             fflush(NULL);
             pid_t pid = fork();
             if (pid == -1) { perror("fork"); failed = 1; break; }
             if (pid == 0) {
-                shmdt(clock);
+                if (shmdt(clock) == -1) { perror("child shmdt"); _exit(1); }
                 execl("./user_proc", "./user_proc", durationText, (char *)NULL);
-                perror("execl user_proc");
-                _exit(1);
+                perror("execl user_proc"); _exit(1);
             }
-            table[slot] = (struct PCB){ .occupied = 1, .pid = pid,
-                .simulatedPid = launched + 1, .startTime = now,
-                .requestedResource = -1 };
-            ++launched;
-            ++running;
+            clearPCB(&table[slot]);
+            table[slot].occupied = 1; table[slot].pid = pid;
+            table[slot].simulatedPid = launched + 1; table[slot].startTime = now;
+            ++launched; ++running;
             nextLaunch = now + interval;
             struct Message ready = {0};
-            if (receiveReply(msgid, pid, &ready) == -1 ||
-                ready.status != READY) {
-                if (!stopRequested) { perror("OSS READY"); failed = 1; }
+            if (receiveReply(msgid, pid, &ready) == -1 || ready.status != READY) {
+                if (!stopRequested) { logOSS("OSS: READY exchange failed\n"); failed = 1; }
                 break;
             }
-            logOSS("OSS: P%d PID %ld ready; lifetime %llu ns\n",
-                   table[slot].simulatedPid, (long)pid, duration);
+            logOSS("OSS: P%d PID %ld ready; lifetime %llu ns\n", table[slot].simulatedPid,
+                   (long)pid, duration);
         }
-        /* Stage 8: advance simulated clock by 10 ms before dispatch. */
-        incrementClock(clock, TICK_NS);
-        /* Attempt FIFO unblocking before selecting a runnable worker. */
-        if (grantWaiting(table, res, msgid, clock, &deferredGrants) == -1) {
-            if (!stopRequested) { perror("OSS granting queued request"); failed = 1; }
-            break;
-        }
-        /* Find the next live, unblocked worker. */
+        /* I/O events are handled as the clock advances, including when idle. */
         int slot = -1;
         for (int step = 0; step < MAX_PROCESSES; ++step) {
             int candidate = (nextSlot + step) % MAX_PROCESSES;
             if (table[candidate].occupied && !table[candidate].blocked) {
-                slot = candidate;
-                nextSlot = (candidate + 1) % MAX_PROCESSES;
-                break;
+                slot = candidate; nextSlot = (candidate + 1) % MAX_PROCESSES; break;
             }
         }
         if (slot >= 0) {
             struct PCB *pcb = &table[slot];
             pid_t pid = pcb->pid;
             struct Message reply = {0};
-            if (sendMessage(msgid, pid, DISPATCH, -1) == -1 ||
+            if (sendMessage(msgid, pid, DISPATCH, -1, 0) == -1 ||
                 receiveReply(msgid, pid, &reply) == -1) {
                 if (!stopRequested) { perror("OSS worker exchange"); failed = 1; }
                 break;
             }
             if (reply.status == TERMINATED) {
-                releaseAll(pcb, res);
-                if (grantWaiting(table, res, msgid, clock,
-                                 &deferredGrants) == -1) {
-                    if (!stopRequested) { perror("OSS wake after termination"); failed = 1; }
-                    break;
-                }
                 int status = 0;
                 pid_t waited;
                 do { waited = waitpid(pid, &status, 0); }
                 while (waited == -1 && errno == EINTR && !stopRequested);
-                if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
-                    if (!stopRequested) { perror("OSS waitpid/worker"); failed = 1; }
+                if (waited != pid) {
+                    if (!stopRequested) { perror("waitpid"); failed = 1; }
                     break;
                 }
-                logOSS("OSS: P%d terminated normally at %u:%09u\n",
-                       pcb->simulatedPid, clock->seconds, clock->nanoseconds);
-                *pcb = (struct PCB){ .requestedResource = -1 };
-                --running;
-                ++completed;
-            } else if (reply.status == REQUEST || reply.status == RELEASE) {
-                int r = reply.resource;
-                if (r < 0 || r >= RESOURCE_CLASSES) {
-                    logOSS("OSS: Invalid resource identifier\n");
-                    failed = 1; break;
-                }
-                if (reply.status == REQUEST) {
-                    ++requests;
-                    if (verbose) logOSS("OSS has detected P%d requesting R%d at %u:%09u\n",
-                           pcb->simulatedPid, r,
-                           clock->seconds, clock->nanoseconds);
-                    if (pcb->resourcesAllocated[r] >= INSTANCES_PER_RESOURCE) {
-                        logOSS("OSS: Worker exceeded per-resource maximum\n");
-                        failed = 1; break;
-                    }
-                    if (res[r].available == 0) {
-                        /* Do not reply. The worker waits for GRANTED. */
-                        pcb->blocked = 1;
-                        pcb->requestedResource = r;
-                        pcb->requestOrder = ++requestSequence;
-                        ++blockedRequests;
-                        if (verbose) logOSS("OSS: Blocking P%d waiting for R%d at %u:%09u\n",
-                               pcb->simulatedPid, r,
-                               clock->seconds, clock->nanoseconds);
-                    } else {
-                        --res[r].available;
-                        ++pcb->resourcesAllocated[r];
-                        ++immediateGrants;
-                        ++grantsSinceStart;
-                        if (grantsSinceStart % 20 == 0)
-                            printTables(table, res, clock);
-                        if (verbose) logOSS("OSS granting P%d request R%d at %u:%09u\n",
-                               pcb->simulatedPid, r,
-                               clock->seconds, clock->nanoseconds);
-                        if (sendMessage(msgid, pid, GRANTED, r) == -1) {
-                            if (!stopRequested) { perror("OSS GRANTED"); failed = 1; }
-                            break;
-                        }
-                    }
-                } else {
-                    if (pcb->resourcesAllocated[r] <= 0) {
-                        logOSS("OSS: Invalid release by P%d of R%d\n",
-                               pcb->simulatedPid, r);
-                        failed = 1; break;
-                    }
-                    --pcb->resourcesAllocated[r];
-                    ++res[r].available;
-                    ++releases;
-                    if (verbose) logOSS("OSS acknowledged P%d releasing R%d at %u:%09u\n",
-                           pcb->simulatedPid, r,
-                           clock->seconds, clock->nanoseconds);
-                    if (sendMessage(msgid, pid, RELEASE, r) == -1) {
-                        if (!stopRequested) { perror("OSS RELEASE"); failed = 1; }
-                        break;
-                    }
-                    if (grantWaiting(table, res, msgid, clock,
-                                     &deferredGrants) == -1) {
-                        if (!stopRequested) { perror("OSS wake after release"); failed = 1; }
-                        break;
-                    }
+                if (!WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
+                logOSS("OSS: P%d terminated at %u:%09u; accesses %llu; effective memory access time %.2f ns\n",
+                       pcb->simulatedPid, clock->seconds, clock->nanoseconds, pcb->accesses,
+                       pcb->accesses ? (double)pcb->accessTime / (double)pcb->accesses : 0.0);
+                releaseAll(pcb, frames, &stats);
+                clearPCB(pcb); --running;
+                if (!failed) ++completed;
+                else break;
+            } else if (reply.status == REQUEST) {
+                if (handleRequest(table, frames, &disk, slot, &reply, clock, msgid,
+                                  &requestSequence, &stats) == -1) {
+                    if (!stopRequested) { perror("OSS memory request"); failed = 1; }
+                    break;
                 }
             } else {
                 logOSS("OSS: Unexpected worker status %d\n", reply.status);
                 failed = 1; break;
             }
-            if (verifyResources(table, res) == -1) {
-                logOSS("OSS: Resource accounting invariant failed\n");
-                failed = 1; break;
+        }
+        /* All live processes waiting is not resource deadlock. Advance to the
+         * head's completion instead of killing a victim. Check after dispatch
+         * too, because the last runnable worker may have just faulted. */
+        int blocked = 0;
+        for (int p = 0; p < MAX_PROCESSES; ++p)
+            if (table[p].occupied && table[p].blocked) ++blocked;
+        if (running > 0 && blocked == running && disk.slot >= 0) {
+            ++stats.softWaits;
+            logOSS("OSS: All %d processes blocked on disk (soft wait); advancing to next completion\n", running);
+            now = clockValue(clock);
+            unsigned long long delta = disk.finish > now ? disk.finish - now : 0;
+            if (advanceTime(table, frames, &disk, clock, msgid, delta, &stats) == -1) {
+                if (!stopRequested) { perror("OSS disk completion"); failed = 1; }
+                break;
             }
         }
-        /* Stage 8: advance simulated clock another 10 ms after dispatch,
-         * including when all workers are blocked. */
-        incrementClock(clock, TICK_NS);
-        /* Stage 6: check at every simulated one-second boundary, including idle
-         * periods when all workers are blocked. Never modify allocations. */
-        while (clockValue(clock) >= nextDeadlock) {
-            ++deadlockChecks;
-            int deadlocked[MAX_PROCESSES] = {0};
-            int count = detectDeadlock(table, res, clock, deadlocked);
-            if (count > 0) {
-                ++detectionsWithDeadlock;
-                int victim = chooseDeadlockVictim(table, deadlocked);
-                if (victim < 0) {
-                    logOSS("OSS: Deadlock victim selection failed\n");
-                    failed = 1;
-                    break;
-                }
-                struct PCB *pcb = &table[victim];
-                logOSS("OSS: Killing deadlocked P%d PID %ld at %u:%09u\n",
-                       pcb->simulatedPid, (long)pcb->pid,
-                       clock->seconds, clock->nanoseconds);
-                if (terminateDeadlockVictim(pcb) == -1) {
-                    if (!stopRequested) {
-                        perror("OSS waitpid deadlock victim");
-                        failed = 1;
-                    }
-                    break;
-                }
-                /* Stage 7: no future reply will be sent to this dead process.
-                 * Clear the pending request before reusing the PCB slot. */
-                pcb->blocked = 0;
-                pcb->requestedResource = -1;
-                pcb->requestOrder = 0;
-                releaseAll(pcb, res);
-                *pcb = (struct PCB){ .requestedResource = -1 };
-                --running;
-                ++deadlockVictims;
-                if (grantWaiting(table, res, msgid, clock,
-                                 &deferredGrants) == -1) {
-                    if (!stopRequested) {
-                        perror("OSS wake after deadlock recovery");
-                        failed = 1;
-                    }
-                    break;
-                }
-                if (verifyResources(table, res) == -1) {
-                    logOSS("OSS: Resource accounting invariant failed "
-                           "after deadlock recovery\n");
-                    failed = 1;
-                    break;
-                }
-                logOSS("OSS: Deadlock recovery complete; %d active "
-                       "worker(s) remain\n", running);
-            }
-            nextDeadlock += DEADLOCK_INTERVAL_NS;
+        if (advanceTime(table, frames, &disk, clock, msgid, TICK_NS, &stats) == -1) {
+            if (!stopRequested) { perror("OSS disk completion"); failed = 1; }
+            break;
         }
-        if (failed || stopRequested) break;
+        if (verifyMemory(table, frames) == -1) {
+            logOSS("OSS: Page/frame mapping invariant failed\n"); failed = 1; break;
+        }
         if (clockValue(clock) >= nextPrint) {
-            printTables(table, res, clock);
-            nextPrint = (clockValue(clock) / HALF_SECOND_NS + 1)
-                        * HALF_SECOND_NS;
+            printTables(table, frames, clock, &disk);
+            nextPrint = (clockValue(clock) / HALF_SECOND_NS + 1) * HALF_SECOND_NS;
         }
     }
-
+    if (!failed && !stopRequested) {
+        if (running != 0 || disk.slot != -1 || stats.completed != stats.reads + stats.writes ||
+            stats.hits + stats.faults != stats.reads + stats.writes) {
+            logOSS("OSS: Final accounting invariant failed\n"); failed = 1;
+        }
+        for (int f = 0; f < FRAME_COUNT; ++f)
+            if (frames[f].occupied) { logOSS("OSS: Frame leak %d\n", f); failed = 1; }
+        printTables(table, frames, clock, &disk);
+    }
 cleanup:
     if (stopRequested) logOSS("OSS: Shutdown requested by signal %d\n", stopRequested);
     if (failed) logOSS("OSS: Stopping after an error\n");
@@ -668,36 +586,31 @@ cleanup:
         perror("msgctl IPC_RMID"); failed = 1;
     }
     for (int p = 0; p < MAX_PROCESSES; ++p)
-        if (table[p].occupied) kill(table[p].pid, SIGKILL);
-    while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) {
-        errno = 0;
+        if (table[p].occupied && kill(table[p].pid, SIGKILL) == -1 && errno != ESRCH) {
+            perror("kill"); failed = 1;
+        }
+    for (;;) {
+        if (waitpid(-1, NULL, 0) > 0) continue;
+        if (errno == EINTR) continue;
+        if (errno != ECHILD) { perror("waitpid cleanup"); failed = 1; }
+        break;
     }
     alarm(0);
-    if (clock != (void *)-1 && shmdt(clock) == -1) {
-        perror("shmdt"); failed = 1;
-    }
-    if (shmid != -1 && shmctl(shmid, IPC_RMID, NULL) == -1) {
-        perror("shmctl IPC_RMID"); failed = 1;
-    }
-    finalOSS("OSS PID:%ld Terminating\n", (long)getpid());
-    finalOSS("Workers launched: %d\n", launched);
-    finalOSS("Workers completed normally: %d\n", completed);
-    finalOSS("Total resource requests: %llu\n", requests);
-    finalOSS("Immediately granted: %llu\n", immediateGrants);
-    finalOSS("Total resource releases: %llu\n", releases);
-    finalOSS("Requests blocked initially: %llu\n", blockedRequests);
-    finalOSS("Deferred requests eventually granted: %llu\n", deferredGrants);
-    finalOSS("Immediate grant percentage: %.2f%%\n",
-           requests ? 100.0 * (double)immediateGrants / (double)requests : 0.0);
-    finalOSS("Deadlock checks: %llu\n", deadlockChecks);
-    finalOSS("Checks reporting deadlock: %llu\n", detectionsWithDeadlock);
-    finalOSS("Deadlock victims: %llu\n", deadlockVictims);
-    finalOSS("Ordinary log lines: %u (maximum %u)\n", logLines, MAX_LOG_LINES);
-    if (logFile) fclose(logFile);
+    if (clock != (void *)-1 && shmdt(clock) == -1) { perror("shmdt"); failed = 1; }
+    if (shmid != -1 && shmctl(shmid, IPC_RMID, NULL) == -1) { perror("shmctl IPC_RMID"); failed = 1; }
+    logOSS("OSS PID:%ld Terminating\n", (long)getpid());
+    logOSS("Workers launched: %d\nWorkers completed normally: %d\n", launched, completed);
+    logOSS("Total memory requests: %llu\nCompleted memory accesses: %llu\n", stats.reads + stats.writes, stats.completed);
+    logOSS("Total page faults: %llu\nTotal reads: %llu\nTotal writes: %llu\n", stats.faults, stats.reads, stats.writes);
+    logOSS("Page hits: %llu\nPage replacements: %llu\nDirty page evictions: %llu\n", stats.hits, stats.replacements, stats.dirtyEvictions);
+    logOSS("Dirty bit flips (both directions): %llu\nDirty bit sets (0 to 1): %llu\n", stats.dirtyFlips, stats.dirtySets);
+    logOSS("Percentage of page faults: %.2f%%\n", stats.reads + stats.writes ?
+           100.0 * (double)stats.faults / (double)(stats.reads + stats.writes) : 0.0);
+    logOSS("Effective memory access time: %.2f ns\nAll-blocked soft waits: %llu\n",
+           stats.completed ? (double)stats.accessTime / (double)stats.completed : 0.0, stats.softWaits);
+    if (fclose(logFile) == EOF) { perror("fclose"); failed = 1; }
     return (failed || stopRequested) ? 1 : 0;
 badOptions:
     fprintf(stderr, "Invalid command-line options\n");
-    printHelp(argv[0]);
-    return 1;
+    printHelp(argv[0]); return 1;
 }
-
