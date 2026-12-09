@@ -9,10 +9,12 @@
 #include <unistd.h>
 #include "ipc.h"
 
-static int sendMessage(int q, pid_t parent, int status, int address, int write)
+static int sendMessage(int q, pid_t parent, int status, int address, int write,
+                       unsigned long long observedTime)
 {
     struct Message m = { .mtype = (long)parent, .sender = getpid(),
-                         .status = status, .address = address, .write = write };
+                         .status = status, .address = address, .write = write,
+                         .observedTime = observedTime };
     while (msgsnd(q, &m, MESSAGE_SIZE, 0) == -1) {
         if (errno != EINTR) return -1;
     }
@@ -61,9 +63,10 @@ int main(int argc, char **argv)
     int failed = 0;
     unsigned long long start = clockValue(clock);
     srand((unsigned int)time(NULL) ^ ((unsigned int)getpid() * 2654435761U));
-    if (sendMessage(msgid, parent, READY, -1, 0) == -1) {
-        failed = 1; goto cleanup;
+    if (sendMessage(msgid, parent, READY, -1, 0, start) == -1) {
+        perror("user_proc READY"); failed = 1; goto cleanup;
     }
+
     for (;;) {
         struct Message msg = {0};
         int rc = receiveMessage(msgid, parent, &msg);
@@ -71,25 +74,29 @@ int main(int argc, char **argv)
         if (msg.status == SHUTDOWN) break;
         if (msg.status != DISPATCH) { failed = 1; break; }
         unsigned long long now = clockValue(clock);
-        if (STAGE == 2 || now - start >= lifetime) {
-            if (sendMessage(msgid, parent, TERMINATED, -1, 0) == -1)
-                failed = 1;
+        if (now - start >= lifetime) {
+            if (sendMessage(msgid, parent, TERMINATED, -1, 0, now) == -1) {
+                perror("user_proc TERMINATED"); failed = 1;
+            }
             break;
         }
-        /* Stage 3: replace resource selection with a logical address.
-         * Reads are favored 70% of the time; valid pages are 0 through 31. */
+
+        /* Choose a logical page, an offset, and a read/write operation. */
         int page = rand() % PAGE_COUNT;
         int offset = rand() % PAGE_SIZE;
         int address = page * PAGE_SIZE + offset;
         int write = (rand() % 100) >= 70;
-        if (sendMessage(msgid, parent, REQUEST, address, write) == -1) {
-            failed = 1; break;
+        if (sendMessage(msgid, parent, REQUEST, address, write, now) == -1) {
+            perror("user_proc REQUEST"); failed = 1; break;
         }
-        /* On a page fault, this receive blocks until OSS completes disk I/O. */
+
+        /* Do not issue another request until OSS grants this access. */
         rc = receiveMessage(msgid, parent, &msg);
         if (rc != 0) { failed = rc < 0; break; }
         if (msg.status == SHUTDOWN) break;
-        if (msg.status != GRANTED || msg.address != address || msg.write != write) {
+        if (msg.status != GRANTED || msg.address != address ||
+            msg.write != write) {
+            fprintf(stderr, "user_proc: invalid memory grant\n");
             failed = 1; break;
         }
     }
@@ -97,4 +104,3 @@ cleanup:
     if (shmdt(clock) == -1) { perror("user_proc shmdt"); failed = 1; }
     return failed;
 }
-
