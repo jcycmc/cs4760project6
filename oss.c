@@ -46,6 +46,8 @@ struct DiskQueue {
     int slots[MAX_PROCESSES];
     int count, frame, peak;
     unsigned long long completed, allBlocked;
+    unsigned long long dirtyEvictions, diskWrites, dirtySets, dirtyClears;
+    int writeback; /* pending dirty writeback for the head request */
 };
 
 static volatile sig_atomic_t stopRequested = 0;
@@ -56,6 +58,7 @@ static void signalHandler(int sig)
 {
     stopRequested = sig;
 }
+
 
 static void logOSS(const char *fmt, ...)
 {
@@ -98,7 +101,7 @@ static void printHelp(const char *name)
     printf("Usage: %s [-h] [-n proc] [-s simul] [-t seconds] "
            "[-i seconds] [-f logfile] [-v|-q]\n", name);
     printf("Defaults: -n 1 -s 1 -t 1 -i 0.1 -f log.txt\n");
-    printf("Stage 6: FIFO disk queue, blocking and 14 ms page-in service.\n");
+    printf("Stage 7: dirty bits, 14 ms reads and 28 ms dirty replacements; FIFO victims.\n");
     printf("-t maximum simulated lifetime; -i simulated launch interval.\n-s capped at 18; -q suppresses per-access logs; -v enables them.\n");
 }
 
@@ -152,7 +155,7 @@ static int verifyMemory(const struct PCB table[],
         int p = frame->owner, page = frame->page;
         if (p < 0 || p >= MAX_PROCESSES || page < 0 || page >= PAGE_COUNT ||
             !table[p].occupied || table[p].pageTable[page] != f ||
-            !frame->loadedOrder || frame->dirtyBit) return -1;
+            !frame->loadedOrder || (frame->dirtyBit != 0 && frame->dirtyBit != 1)) return -1;
     }
     return 0;
 }
@@ -172,15 +175,24 @@ static int chooseFrame(const struct FrameTable frames[])
 /* Reserve a free frame or invalidate the old page before I/O starts.
  * No mapping for the incoming page is visible until its disk read completes. */
 static int reserveFrame(struct PCB table[], struct FrameTable frames[],
-                        int slot, int page, unsigned long long *replacements)
+                        int slot, int page, unsigned long long *replacements,
+                        struct DiskQueue *disk)
 {
     int f = chooseFrame(frames);
+    disk->writeback = 0;
     struct FrameTable *frame = &frames[f];
     if (frame->occupied) {
         int oldOwner = frame->owner, oldPage = frame->page;
         if (verbose) logOSS("OSS: Replacing frame %d (P%d page %d) with P%d page %d\n",
                             f, table[oldOwner].simulatedPid, oldPage,
                             table[slot].simulatedPid, page);
+        if (frame->dirtyBit) {
+            disk->writeback = 1;
+            ++disk->dirtyEvictions;
+            ++disk->dirtyClears;
+            logOSS("OSS: Dirty bit of frame %d set; adding 14 ms disk writeback for P%d page %d\n",
+                   f, table[oldOwner].simulatedPid, oldPage);
+        }
         table[oldOwner].pageTable[oldPage] = -1;
         ++*replacements;
     }
@@ -203,12 +215,14 @@ static void loadPage(struct PCB table[], struct FrameTable frames[],
 
 /* Clear BOTH the frame and its page-table entry before PCB reuse. */
 static int releaseFrames(struct PCB table[], struct FrameTable frames[],
-                         int slot)
+                         int slot, struct DiskQueue *disk)
 {
     int released = 0;
     for (int page = 0; page < PAGE_COUNT; ++page) {
         int f = table[slot].pageTable[page];
         if (f == -1) continue;
+        /* Terminated processes discard their private address space. */
+        if (frames[f].dirtyBit) ++disk->dirtyClears;
         clearFrame(&frames[f]);
         table[slot].pageTable[page] = -1;
         ++released;
@@ -279,8 +293,16 @@ static int sendMessage(int q, pid_t pid, int status, int address, int write)
 
 static int grantAccess(struct PCB *pcb, struct FrameTable *frame,
                        struct Clock *clock, int msgid, int address, int write,
-                       unsigned long long requestedAt, unsigned long long *grants)
+                       unsigned long long requestedAt, unsigned long long *grants,
+                       struct DiskQueue *disk)
 {
+    /* A newly loaded page starts clean; the pending write can dirty it. */
+    if (write && !frame->dirtyBit) {
+        frame->dirtyBit = 1;
+        ++disk->dirtySets;
+        if (verbose) logOSS("OSS: Dirty bit set for P%d page %d\n",
+                            pcb->simulatedPid, frame->page);
+    }
     incrementClock(clock, ACCESS_NS);
     frame->lastUsed = clockValue(clock);
     if (sendMessage(msgid, pcb->pid, GRANTED, address, write) == -1)
@@ -301,11 +323,12 @@ static void startDisk(struct PCB table[], struct FrameTable frames[],
 {
     struct PCB *pcb = &table[disk->slots[0]];
     int page = pcb->requestedAddress / PAGE_SIZE;
-    disk->frame = reserveFrame(table, frames, disk->slots[0], page, replacements);
-    pcb->eventWait = clockValue(clock) + DISK_NS;
+    disk->frame = reserveFrame(table, frames, disk->slots[0], page, replacements, disk);
+    unsigned long long service = DISK_NS + (disk->writeback ? DISK_NS : 0);
+    pcb->eventWait = clockValue(clock) + service;
     if (verbose) logOSS("OSS: Disk start P%d frame %d at %llu ns; service %llu ns; due %llu ns\n",
                         pcb->simulatedPid, disk->frame, clockValue(clock),
-                        DISK_NS, pcb->eventWait);
+                        service, pcb->eventWait);
 }
 
 static int enqueueFault(struct PCB table[], struct FrameTable frames[],
@@ -335,7 +358,8 @@ static int verifyDisk(const struct PCB table[], const struct FrameTable frames[]
     if (disk->count) {
         if (disk->frame < 0 || disk->frame >= FRAME_COUNT ||
             frames[disk->frame].occupied) return -1;
-    } else if (disk->frame != -1) return -1;
+        if (disk->writeback != 0 && disk->writeback != 1) return -1;
+    } else if (disk->frame != -1 || disk->writeback) return -1;
     int seen[MAX_PROCESSES] = {0};
     for (int i = 0; i < disk->count; ++i) {
         int p = disk->slots[i];
@@ -371,6 +395,8 @@ static int advanceWithDisk(struct PCB table[], struct FrameTable frames[],
         if (due > clockValue(clock)) incrementClock(clock, due - clockValue(clock));
         int address = pcb->requestedAddress, write = pcb->requestedWrite;
         int f = disk->frame;
+        if (disk->writeback) ++disk->diskWrites;
+        disk->writeback = 0;
         loadPage(table, frames, slot, address / PAGE_SIZE, f, ++disk->completed);
         int occupied = countOccupied(frames);
         if (occupied > *peakFrames) *peakFrames = occupied;
@@ -385,7 +411,7 @@ static int advanceWithDisk(struct PCB table[], struct FrameTable frames[],
         pcb->requestedAddress = -1;
         pcb->requestedWrite = 0;
         if (grantAccess(pcb, &frames[f], clock, msgid, address, write,
-                        pcb->requestTime, grants) == -1) return -1;
+                        pcb->requestTime, grants, disk) == -1) return -1;
         pcb->requestTime = 0;
         /* Service begins after the just-completed memory access. */
         if (disk->count) startDisk(table, frames, disk, clock, replacements);
@@ -406,8 +432,7 @@ static int receiveReply(int q, pid_t expected, pid_t *child,
         if (errno == EINTR) continue;
         int empty = n == -1 && errno == ENOMSG;
 #ifdef __CYGWIN__
-        /* Some Cygwin IPC versions report an empty queue as 0xffffffff
-         * with errno left at zero (observed during earlier assignments). */
+
         if (errno == 0 && (unsigned long long)n == 4294967295ULL)
             empty = 1;
         if (errno == 0 && n == -1) empty = 1;
@@ -430,7 +455,6 @@ static int receiveReply(int q, pid_t expected, pid_t *child,
     errno = EINTR;
     return -1;
 }
-
 
 static int realElapsedAtLeast(const struct timespec *started,
                               unsigned long long threshold)
@@ -468,7 +492,6 @@ int main(int argc, char **argv)
     int totalWorkers = 1, maxSimultaneous = 1, option;
     double maxWorkerTime = 1.0, launchInterval = 0.1, value;
     const char *filename = "log.txt";
-
 
     while ((option = getopt(argc, argv, "hn:s:t:i:f:vq")) != -1) {
         switch (option) {
@@ -528,7 +551,7 @@ int main(int argc, char **argv)
     logOSS("OSS starting PID:%ld -n %d -s %d -t %.3f -i %.3f\n",
            (long)getpid(), totalWorkers, maxSimultaneous,
            maxWorkerTime, launchInterval);
-    logOSS("OSS: Assignment 6 Stage 6\n");
+    logOSS("OSS: Assignment 6 Stage 7\n");
     alarm(SAFETY_ALARM_SECONDS);
     if (clock_gettime(CLOCK_MONOTONIC, &realStart) == -1) {
         perror("clock_gettime"); failed = 1; goto cleanup;
@@ -556,7 +579,7 @@ int main(int argc, char **argv)
     if (verifyEmptyMemory(table, frames) == -1) { failed = 1; goto cleanup; }
     logOSS("OSS: Initialized %d PCBs, %d pages per PCB, %d free frames\n",
            MAX_PROCESSES, PAGE_COUNT, FRAME_COUNT);
-
+   
     while (!stopRequested) {
         int cutoff = realElapsedAtLeast(&realStart, LAUNCH_CUTOFF_NS);
         if (cutoff == -1) {
@@ -647,7 +670,7 @@ int main(int argc, char **argv)
                     logOSS("OSS: Memory mapping invariant failed before release\n");
                     failed = 1; goto cleanup;
                 }
-                int released = releaseFrames(table, frames, slot);
+                int released = releaseFrames(table, frames, slot, &disk);
                 reclaimed += (unsigned long long)released;
                 logOSS("OSS: Reclaimed %d frames from P%d\n", released, pcb->simulatedPid);
                 logOSS("OSS: P%d effective memory access time: %.2f ns (%llu accesses)\n",
@@ -691,7 +714,7 @@ int main(int argc, char **argv)
                     if (verbose) logOSS("OSS: Page hit for P%d page %d in frame %d\n",
                                         pcb->simulatedPid, page, frame);
                     if (grantAccess(pcb, &frames[frame], clock, msgid, reply.address,
-                                    reply.write, now, &grants) == -1) {
+                                    reply.write, now, &grants, &disk) == -1) {
                         perror("OSS GRANTED"); failed = 1; goto cleanup;
                     }
                 }
@@ -778,6 +801,11 @@ cleanup:
     logOSS("Total page faults: %llu\n", faults);
     logOSS("Total frame replacements: %llu\n", replacements);
     logOSS("Disk reads completed: %llu\n", disk.completed);
+    logOSS("Dirty frame evictions: %llu\n", disk.dirtyEvictions);
+    logOSS("Disk writebacks completed: %llu\n", disk.diskWrites);
+    logOSS("Dirty bit sets (0->1): %llu\n", disk.dirtySets);
+    logOSS("Dirty bit clears (1->0): %llu\n", disk.dirtyClears);
+    logOSS("Total dirty bit flips: %llu\n", disk.dirtySets + disk.dirtyClears);
     logOSS("Peak disk queue depth: %d\n", disk.peak);
     logOSS("All-blocked I/O advances: %llu\n", disk.allBlocked);
     logOSS("Frames reclaimed on normal termination: %llu\n", reclaimed);
@@ -788,8 +816,10 @@ cleanup:
         requests != hits + faults || replacements > faults) failed = 1;
     /* Every loaded page is eventually evicted or reclaimed at normal exit. */
     if (!stopRequested && !failed &&
-        (faults != replacements + reclaimed || faults != disk.completed)) failed = 1;
-    logOSS("OSS: Stage 6 %s\n", (failed || stopRequested) ? "FAILED" : "PASS");
+        (faults != replacements + reclaimed || faults != disk.completed ||
+         disk.dirtyEvictions != disk.diskWrites || disk.dirtyEvictions > replacements ||
+         disk.dirtySets != disk.dirtyClears || disk.dirtySets > writes)) failed = 1;
+    logOSS("OSS: Stage 7 %s\n", (failed || stopRequested) ? "FAILED" : "PASS");
     if (fflush(stdout) == EOF || ferror(stdout)) failed = 1;
     if (ferror(logFile)) failed = 1;
     if (fclose(logFile) == EOF) { perror("fclose"); failed = 1; }
