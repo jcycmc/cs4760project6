@@ -15,6 +15,7 @@
 
 #define TICK_NS 10000000ULL
 #define ACCESS_NS 100ULL
+#define HALF_SECOND_NS 500000000ULL
 #define SAFETY_ALARM_SECONDS 15
 #define LAUNCH_CUTOFF_NS (5ULL * BILLION)
 
@@ -32,6 +33,7 @@ struct PCB {
 struct FrameTable {
     int occupied, owner, page, dirtyBit;
     unsigned long long lastUsed;
+    unsigned long long loadedOrder; /* FIFO insertion order; not updated on hits. */
 };
 
 static volatile sig_atomic_t stopRequested = 0;
@@ -43,6 +45,7 @@ static void signalHandler(int sig)
     stopRequested = sig;
 }
 
+/* Assignment 5 dual-output logging, without the resource-log cap. */
 static void logOSS(const char *fmt, ...)
 {
     va_list args, copy;
@@ -84,7 +87,7 @@ static void printHelp(const char *name)
     printf("Usage: %s [-h] [-n proc] [-s simul] [-t seconds] "
            "[-i seconds] [-f logfile] [-v|-q]\n", name);
     printf("Defaults: -n 1 -s 1 -t 1 -i 0.1 -f log.txt\n");
-    printf("Stage 4: multiple workers, round-robin and immediate grants.\n");
+    printf("Stage 5: paging, immediate page faults and temporary FIFO replacement.\n");
     printf("-t maximum simulated lifetime; -i simulated launch interval.\n-s capped at 18; -q suppresses per-access logs; -v enables them.\n");
 }
 
@@ -109,9 +112,122 @@ static int verifyEmptyMemory(const struct PCB table[],
             if (table[p].pageTable[page] != -1) return -1;
     for (int f = 0; f < FRAME_COUNT; ++f)
         if (frames[f].occupied || frames[f].owner != -1 ||
-            frames[f].page != -1 || frames[f].dirtyBit || frames[f].lastUsed)
+            frames[f].page != -1 || frames[f].dirtyBit || frames[f].lastUsed || frames[f].loadedOrder)
             return -1;
     return 0;
+}
+
+/* Check both directions of the page-table/frame-table mapping. */
+static int verifyMemory(const struct PCB table[],
+                        const struct FrameTable frames[])
+{
+    for (int p = 0; p < MAX_PROCESSES; ++p) {
+        for (int page = 0; page < PAGE_COUNT; ++page) {
+            int f = table[p].pageTable[page];
+            if (f == -1) continue;
+            if (!table[p].occupied || f < 0 || f >= FRAME_COUNT ||
+                !frames[f].occupied || frames[f].owner != p ||
+                frames[f].page != page) return -1;
+        }
+    }
+    for (int f = 0; f < FRAME_COUNT; ++f) {
+        const struct FrameTable *frame = &frames[f];
+        if (!frame->occupied) {
+            if (frame->owner != -1 || frame->page != -1 ||
+                frame->dirtyBit || frame->lastUsed || frame->loadedOrder)
+                return -1;
+            continue;
+        }
+        int p = frame->owner, page = frame->page;
+        if (p < 0 || p >= MAX_PROCESSES || page < 0 || page >= PAGE_COUNT ||
+            !table[p].occupied || table[p].pageTable[page] != f ||
+            !frame->loadedOrder || frame->dirtyBit) return -1;
+    }
+    return 0;
+}
+
+static int chooseFrame(const struct FrameTable frames[])
+{
+    for (int f = 0; f < FRAME_COUNT; ++f)
+        if (!frames[f].occupied) return f;
+    int victim = 0;
+    for (int f = 1; f < FRAME_COUNT; ++f)
+        if (frames[f].loadedOrder < frames[victim].loadedOrder)
+            victim = f;
+    return victim;
+}
+
+static int loadPage(struct PCB table[], struct FrameTable frames[],
+                    int slot, int page, unsigned long long order,
+                    unsigned long long *replacements)
+{
+    int f = chooseFrame(frames);
+    struct FrameTable *frame = &frames[f];
+    if (frame->occupied) {
+        int oldOwner = frame->owner, oldPage = frame->page;
+        if (verbose) logOSS("OSS: Replacing frame %d (P%d page %d) with P%d page %d\n",
+                            f, table[oldOwner].simulatedPid, oldPage,
+                            table[slot].simulatedPid, page);
+        /* Invalidate the old owner's mapping BEFORE reusing the frame. */
+        table[oldOwner].pageTable[oldPage] = -1;
+        ++*replacements;
+    }
+    clearFrame(frame);
+    frame->occupied = 1;
+    frame->owner = slot;
+    frame->page = page;
+    frame->loadedOrder = order;
+    table[slot].pageTable[page] = f;
+    if (verbose) logOSS("OSS: Loaded P%d page %d into frame %d\n",
+                        table[slot].simulatedPid, page, f);
+    return f;
+}
+
+/* Clear BOTH the frame and its page-table entry before PCB reuse. */
+static int releaseFrames(struct PCB table[], struct FrameTable frames[],
+                         int slot)
+{
+    int released = 0;
+    for (int page = 0; page < PAGE_COUNT; ++page) {
+        int f = table[slot].pageTable[page];
+        if (f == -1) continue;
+        clearFrame(&frames[f]);
+        table[slot].pageTable[page] = -1;
+        ++released;
+    }
+    return released;
+}
+
+static int countOccupied(const struct FrameTable frames[])
+{
+    int occupied = 0;
+    for (int f = 0; f < FRAME_COUNT; ++f)
+        occupied += frames[f].occupied != 0;
+    return occupied;
+}
+
+/* Print actual mappings every half simulated second, even in quiet mode. */
+static void printMemory(const struct PCB table[],
+                        const struct FrameTable frames[],
+                        const struct Clock *clock)
+{
+    logOSS("OSS: Memory map at %u:%09u; occupied %d/%d\n",
+           clock->seconds, clock->nanoseconds, countOccupied(frames), FRAME_COUNT);
+    logOSS("Frame Occupied Process Page Dirty LastUsed(ns) FIFOOrder\n");
+    for (int f = 0; f < FRAME_COUNT; ++f) {
+        const struct FrameTable *frame = &frames[f];
+        logOSS("%5d %8s %7d %4d %5d %12llu %9llu\n", f,
+               frame->occupied ? "Yes" : "No",
+               frame->occupied ? table[frame->owner].simulatedPid : -1,
+               frame->page, frame->dirtyBit, frame->lastUsed, frame->loadedOrder);
+    }
+    for (int p = 0; p < MAX_PROCESSES; ++p) {
+        if (!table[p].occupied) continue;
+        logOSS("P%d page table: [", table[p].simulatedPid);
+        for (int page = 0; page < PAGE_COUNT; ++page)
+            logOSS(" %d", table[p].pageTable[page]);
+        logOSS(" ]\n");
+    }
 }
 
 static int sendMessage(int q, pid_t pid, int status, int address, int write)
@@ -138,8 +254,7 @@ static int receiveReply(int q, pid_t expected, pid_t *child,
         if (errno == EINTR) continue;
         int empty = n == -1 && errno == ENOMSG;
 #ifdef __CYGWIN__
-        /* Some Cygwin IPC versions report an empty queue as 0xffffffff
-         * with errno left at zero (observed during earlier assignments). */
+
         if (errno == 0 && (unsigned long long)n == 4294967295ULL)
             empty = 1;
         if (errno == 0 && n == -1) empty = 1;
@@ -162,7 +277,6 @@ static int receiveReply(int q, pid_t expected, pid_t *child,
     errno = EINTR;
     return -1;
 }
-
 
 static int realElapsedAtLeast(const struct timespec *started,
                               unsigned long long threshold)
@@ -201,7 +315,6 @@ int main(int argc, char **argv)
     double maxWorkerTime = 1.0, launchInterval = 0.1, value;
     const char *filename = "log.txt";
 
-
     while ((option = getopt(argc, argv, "hn:s:t:i:f:vq")) != -1) {
         switch (option) {
         case 'h': printHelp(argv[0]); return 0;
@@ -236,10 +349,12 @@ int main(int argc, char **argv)
     int shmid = -1, msgid = -1, failed = 0;
     int launched = 0, completed = 0, running = 0, peakRunning = 0;
     int nextSlot = 0, launchClosed = 0;
-    unsigned long long nextLaunch = 0;
+    unsigned long long nextLaunch = 0, nextPrint = HALF_SECOND_NS;
     unsigned long long interval = (unsigned long long)(launchInterval * BILLION);
     struct timespec realStart;
     unsigned long long requests = 0, reads = 0, writes = 0, grants = 0;
+    unsigned long long hits = 0, faults = 0, replacements = 0, reclaimed = 0;
+    int peakFrames = 0;
     unsigned long long maximum = (unsigned long long)(maxWorkerTime * BILLION);
     srand((unsigned int)time(NULL) ^ (unsigned int)getpid());
     struct sigaction sa = {0};
@@ -257,7 +372,7 @@ int main(int argc, char **argv)
     logOSS("OSS starting PID:%ld -n %d -s %d -t %.3f -i %.3f\n",
            (long)getpid(), totalWorkers, maxSimultaneous,
            maxWorkerTime, launchInterval);
-    logOSS("OSS: Assignment 6 Stage 4\n");
+    logOSS("OSS: Assignment 6 Stage 5\n");
     alarm(SAFETY_ALARM_SECONDS);
     if (clock_gettime(CLOCK_MONOTONIC, &realStart) == -1) {
         perror("clock_gettime"); failed = 1; goto cleanup;
@@ -372,6 +487,13 @@ int main(int argc, char **argv)
                 }
                 logOSS("OSS: P%d TERMINATED at %u:%09u; slot %d released; active %d\n",
                        pcb->simulatedPid, clock->seconds, clock->nanoseconds, slot, running - 1);
+                if (verifyMemory(table, frames) == -1) {
+                    logOSS("OSS: Memory mapping invariant failed before release\n");
+                    failed = 1; goto cleanup;
+                }
+                int released = releaseFrames(table, frames, slot);
+                reclaimed += (unsigned long long)released;
+                logOSS("OSS: Reclaimed %d frames from P%d\n", released, pcb->simulatedPid);
                 clearPCB(pcb);
                 --running;
                 ++completed;
@@ -391,7 +513,26 @@ int main(int argc, char **argv)
                 if (verbose) logOSS("OSS: P%d requesting %s of address %d (page %d, offset %d) at %u:%09u\n",
                        pcb->simulatedPid, reply.write ? "write" : "read", reply.address, page, offset,
                        clock->seconds, clock->nanoseconds);
+                if (verifyMemory(table, frames) == -1) {
+                    logOSS("OSS: Memory mapping invariant failed before access\n");
+                    failed = 1; goto cleanup;
+                }
+                int frame = pcb->pageTable[page];
+                if (frame == -1) {
+                    ++faults;
+                    if (verbose) logOSS("OSS: Page fault for P%d page %d\n",
+                                        pcb->simulatedPid, page);
+                    frame = loadPage(table, frames, slot, page, faults, &replacements);
+                } else {
+                    ++hits;
+                    if (verbose) logOSS("OSS: Page hit for P%d page %d in frame %d\n",
+                                        pcb->simulatedPid, page, frame);
+                }
+
                 incrementClock(clock, ACCESS_NS);
+                frames[frame].lastUsed = clockValue(clock);
+                int occupied = countOccupied(frames);
+                if (occupied > peakFrames) peakFrames = occupied;
                 if (sendMessage(msgid, expected, GRANTED, reply.address, reply.write) == -1) {
                     perror("OSS GRANTED"); failed = 1; goto cleanup;
                 }
@@ -401,15 +542,23 @@ int main(int argc, char **argv)
                        clock->seconds, clock->nanoseconds);
             }
         }
+        if (verifyMemory(table, frames) == -1) {
+            logOSS("OSS: Memory mapping invariant failed after dispatch\n");
+            failed = 1; goto cleanup;
+        }
         /* Advance even when there is no runnable worker. */
         incrementClock(clock, TICK_NS);
+        if (clockValue(clock) >= nextPrint) {
+            printMemory(table, frames, clock);
+            nextPrint = (clockValue(clock) / HALF_SECOND_NS + 1) * HALF_SECOND_NS;
+        }
     }
     if (!stopRequested) {
         if (verifyEmptyMemory(table, frames) == -1 || running != 0 || launched != completed)
             failed = 1;
         for (int p = 0; p < MAX_PROCESSES; ++p)
             if (table[p].occupied) failed = 1;
-        if (!failed) logOSS("OSS: All PCBs cleared; all %d frames remain free\n", FRAME_COUNT);
+        if (!failed) logOSS("OSS: All PCBs cleared; all %d frames are free\n", FRAME_COUNT);
     }
 
 cleanup:
@@ -453,8 +602,18 @@ cleanup:
     logOSS("Total reads: %llu\n", reads);
     logOSS("Total writes: %llu\n", writes);
     logOSS("Total grants: %llu\n", grants);
-    if (requests != reads + writes || requests != grants) failed = 1;
-    logOSS("OSS: Stage 4 %s\n", (failed || stopRequested) ? "FAILED" : "PASS");
+    logOSS("Total page hits: %llu\n", hits);
+    logOSS("Total page faults: %llu\n", faults);
+    logOSS("Total frame replacements: %llu\n", replacements);
+    logOSS("Frames reclaimed on normal termination: %llu\n", reclaimed);
+    logOSS("Peak occupied frames: %d\n", peakFrames);
+    logOSS("Page fault percentage: %.2f%%\n",
+           requests ? 100.0 * (double)faults / (double)requests : 0.0);
+    if (requests != reads + writes || requests != grants ||
+        requests != hits + faults || replacements > faults) failed = 1;
+    /* Every loaded page is eventually evicted or reclaimed at normal exit. */
+    if (!stopRequested && !failed && faults != replacements + reclaimed) failed = 1;
+    logOSS("OSS: Stage 5 %s\n", (failed || stopRequested) ? "FAILED" : "PASS");
     if (fflush(stdout) == EOF || ferror(stdout)) failed = 1;
     if (ferror(logFile)) failed = 1;
     if (fclose(logFile) == EOF) { perror("fclose"); failed = 1; }
