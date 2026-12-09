@@ -680,6 +680,15 @@ int main(int argc, char **argv)
             nextLaunch = now + interval;
             struct Message ready = {0};
             int childStatus = 0;
+fprintf(stderr,
+        "DEBUG OSS: PID=%ld Child=%ld Queue=%d Message size=%zu\n",
+        (long)getpid(),
+        (long)child,
+        msgid,
+        (size_t)MESSAGE_SIZE);
+
+fflush(stderr);
+
             if (receiveReply(msgid, child, &pcb->pid, &childStatus, &ready) == -1) {
                 perror("OSS READY"); failed = 1; goto cleanup;
             }

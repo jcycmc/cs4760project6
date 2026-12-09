@@ -20,7 +20,7 @@ struct Message {
     int status;
     int address;
     int write;
-    unsigned long long observedTime; 
+    unsigned long long observedTime;
 };
 #define MESSAGE_SIZE (sizeof(struct Message) - sizeof(long))
 #endif

@@ -53,19 +53,65 @@ int main(int argc, char **argv)
     errno = 0;
     unsigned long long lifetime = strtoull(argv[1], &end, 10);
     if (errno || end == argv[1] || *end || argv[1][0] == '-') return 1;
-    const char *shmText = getenv(SHM_ENV), *msgText = getenv(MSG_ENV);
-    int shmid, msgid;
-    if (!shmText || !msgText || parseId(shmText, &shmid) ||
-        parseId(msgText, &msgid)) return 1;
-    struct Clock *clock = shmat(shmid, NULL, SHM_RDONLY);
-    if (clock == (void *)-1) { perror("user_proc shmat"); return 1; }
-    pid_t parent = getppid();
-    int failed = 0;
-    unsigned long long start = clockValue(clock);
-    srand((unsigned int)time(NULL) ^ ((unsigned int)getpid() * 2654435761U));
-    if (sendMessage(msgid, parent, READY, -1, 0, start) == -1) {
-        perror("user_proc READY"); failed = 1; goto cleanup;
-    }
+
+    fprintf(stderr, "DEBUG: Worker started, PID=%ld\n",
+        (long)getpid());
+
+const char *shmText = getenv(SHM_ENV);
+const char *msgText = getenv(MSG_ENV);
+
+fprintf(stderr, "DEBUG: SHMID=%s MSGID=%s\n",
+        shmText ? shmText : "NULL",
+        msgText ? msgText : "NULL");
+
+int shmid, msgid;
+
+if (!shmText || !msgText ||
+    parseId(shmText, &shmid) ||
+    parseId(msgText, &msgid)) {
+    fprintf(stderr, "DEBUG: Invalid IPC environment\n");
+    return 1;
+}
+
+fprintf(stderr, "DEBUG: Attaching shared memory %d\n",
+        shmid);
+
+struct Clock *clock = shmat(shmid, NULL, SHM_RDONLY);
+
+if (clock == (void *)-1) {
+    perror("user_proc shmat");
+    return 1;
+}
+
+fprintf(stderr, "DEBUG: Shared memory attached\n");
+
+pid_t parent = getppid();
+int failed = 0;
+
+unsigned long long start = clockValue(clock);
+
+fprintf(stderr,
+        "DEBUG: Worker PID=%ld Parent PID=%ld Queue=%d\n",
+        (long)getpid(), (long)parent, msgid);
+
+fprintf(stderr,
+        "DEBUG: Message size=%zu Start time=%llu\n",
+        (size_t)MESSAGE_SIZE, start);
+
+srand((unsigned int)time(NULL) ^
+      ((unsigned int)getpid() * 2654435761U));
+
+fprintf(stderr, "DEBUG: Sending READY message\n");
+fflush(stderr);
+
+if (sendMessage(msgid, parent, READY, -1, 0, start) == -1) {
+    perror("user_proc READY");
+    failed = 1;
+    goto cleanup;
+}
+
+fprintf(stderr, "DEBUG: READY successfully sent\n");
+fflush(stderr);
 
     for (;;) {
         struct Message msg = {0};
