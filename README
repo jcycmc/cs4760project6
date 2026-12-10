@@ -1,0 +1,173 @@
+CS 4760 - Operating Systems
+Assignment 6 - Memory Management
+Jacob Young
+December 2026
+
+DESCRIPTION
+
+This project simulates demand paging in an operating system using a
+Least Recently Used (LRU) page replacement algorithm. It extends the
+process management, shared memory, message queues, simulated clock and
+round-robin scheduling developed in Assignment 5. The previous resource
+allocation and deadlock detection algorithms have been replaced with
+memory management and disk I/O scheduling.
+
+FILES
+
+oss.c       - Main operating system simulator; manages processes, page
+              tables, physical frames, disk requests and statistics.
+worker.c    - Child process; generates memory requests and checks its
+              assigned simulated lifetime.
+ipc.h       - Shared constants, clock structure and IPC message format.
+Makefile    - Builds oss and user_proc and removes compiled files.
+README      - Project description, usage and implementation details.
+
+COMPILATION AND EXECUTION
+
+The target environment is the university's Linux opsys server with GCC,
+GNU make and System V IPC support. The program can also be built under
+Cygwin where the required IPC services are available.
+
+    make clean
+    make
+    ./oss -h
+    ./oss -n 6 -s 6 -t 0.75 -i 0 -f simulation.log
+
+The Makefile builds two executables, oss and user_proc. Run oss from the
+project directory containing user_proc. The worker is started by OSS
+using fork and exec and should not be run independently.
+
+COMMAND-LINE OPTIONS
+
+Usage: ./oss [-h] [-n proc] [-s simul] [-t seconds] [-i seconds]
+             [-f logfile] [-v|-q]
+
+-h  Display the help message and exit.
+-n  Maximum total number of workers to launch. Default: 1.
+-s  Maximum number of simultaneous workers. Default: 1; capped at 18
+    and at the requested total worker count.
+-t  Upper bound for randomized worker lifetimes in simulated seconds.
+    Default: 1. A value of zero allows immediate termination.
+-i  Minimum interval between worker launches in simulated seconds.
+    Default: 0.1.
+-f  Output log file. Default: log.txt. Existing contents are overwritten.
+-v  Enable detailed memory request logging (default).
+-q  Suppress routine per-access logging while retaining memory maps,
+    important events and summary statistics.
+
+MEMORY ORGANIZATION
+
+Process control block entries:     20
+Maximum simultaneous workers:     18
+Logical memory per process:       32 KiB (32,768 bytes)
+Physical memory:                  64 KiB (65,536 bytes)
+Page/frame size:                  1,024 bytes
+Pages per process:                32
+Physical frames:                  64
+Logical address range:            0-32,767
+Read/write request probabilities: 70% / 30%
+
+Each process has its own page table. A page-table entry of -1 indicates
+that the logical page is not resident in physical memory. Each occupied
+frame records its owner, logical page, dirty bit and last-access time.
+The simulator models memory mappings and timing rather than storing
+actual page contents.
+
+PROCESS SCHEDULING AND IPC
+
+OSS creates a simulated system clock in shared memory and communicates
+with workers through a System V message queue. Workers attach to shared
+memory, send READY and wait for DISPATCH. Runnable workers are selected
+in round-robin order. Each dispatched worker either reports termination
+or requests a random read or write. The worker waits for GRANTED before
+continuing. Blocked workers are skipped until their I/O is completed.
+
+MEMORY MANAGEMENT
+
+For each valid memory request, OSS calculates the page number and offset:
+
+    page   = address / 1024
+    offset = address % 1024
+
+If the page is resident, OSS grants the request after a simulated access
+of 100 nanoseconds and updates the frame's last-access timestamp.
+
+If the page is not resident, a page fault occurs. OSS blocks the worker
+and places its request in a FIFO disk queue. When the request reaches
+the head of the queue, a free frame is reserved if available. Otherwise,
+LRU selects the frame with the oldest last-access timestamp; load order
+breaks timestamp ties. The previous owner's page-table entry is
+invalidated before replacement. The new page is mapped only when disk
+service is complete, and the worker is then granted the memory access.
+
+DIRTY BITS AND DISK TIMING
+
+A newly loaded page is initially clean. A completed write sets the dirty
+bit to 1; reads leave it unchanged. Repeated writes to an already dirty
+page do not count as additional dirty-bit transitions.
+
+Resident page access:               100 ns
+Disk read (free frame/clean victim): 14 ms
+Dirty victim writeback:             14 ms additional
+Total dirty replacement service:    28 ms
+Normal simulator loop increment:    10 ms
+
+Disk requests are serviced one at a time, in FIFO order. Their service
+time begins when they reach the head of the queue, not when they enter
+it. A completed page fault also incurs the 100 ns memory access time.
+When all active workers are blocked, OSS advances the simulated clock
+to the next disk completion so that progress can resume.
+
+TERMINATION AND CLEANUP
+
+Worker creation stops when the requested process count is reached or
+five real seconds have elapsed. Existing workers are allowed to finish.
+A 15-second per-reply timeout protects against stalled child replies.
+When a worker terminates normally, OSS releases its frames, clears its
+PCB and reaps the child. Dirty private pages discarded at termination
+do not require disk writeback in this simulation.
+
+OSS detaches and removes its shared memory and removes its message queue
+on normal termination and supported shutdown paths (SIGINT and SIGTERM).
+Any remaining children are terminated and reaped during cleanup. SIGKILL
+cannot be intercepted for cleanup.
+
+OUTPUT AND STATISTICS
+
+OSS writes normal output to both the terminal and the selected log file.
+Worker diagnostics are not included in the OSS log. Process tables, page
+tables, blocked processes and frame tables are printed initially, at
+approximately half-second simulated intervals, and at normal completion.
+
+The final statistics include workers launched and completed, memory
+requests, reads, writes, grants, page hits, page faults, frame
+replacements, reclaimed frames, disk reads, dirty writebacks, dirty-bit
+sets and clears, total dirty-bit flips, page fault percentage, queue
+depth and effective memory access time. Effective access time includes
+queue waiting, disk service when applicable and memory access latency.
+Both dirty-bit set and clear transitions count toward total flips.
+
+TESTING
+
+The following commands exercise basic paging, concurrent workers, memory
+pressure and PCB reuse. Save the resulting logs for submission.
+
+    mkdir -p results
+    ./oss -n 1 -s 1 -t 0.5 -i 0 -f results/basic.log
+    ./oss -n 6 -s 6 -t 0.75 -i 0 -f results/multi.log
+    ./oss -n 12 -s 12 -t 1.5 -i 0 -f results/concurrent.log
+    ./oss -n 18 -s 18 -t 1.5 -i 0 -f results/pressure.log
+    ./oss -n 24 -s 6 -t 0.3 -i 0 -f results/reuse.log
+    ./oss -n 12 -s 12 -t 20 -i 0 -f results/stress.log
+    ipcs -m
+    ipcs -q
+
+Normal runs should exit with status 0 and report final accounting checks
+PASS and Stage 9 PASS. Stage 10 retains the Stage 9 simulator. Verify
+that requests equal reads plus writes, hits plus faults, and grants;
+that faults equal completed disk reads and replacements plus reclaimed
+frames; and that no frames or outstanding disk requests remain. Worker
+counts must agree at normal completion. Randomized runs may produce
+different totals; repeat the stress test if replacement coverage is
+insufficient. On a shared server, check removal of the program's own IPC
+IDs rather than expecting every user's IPC tables to be empty.
